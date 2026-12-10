@@ -1,0 +1,68 @@
+{
+  "capture_mode": "auto",
+  "selected_adapter": "auto",
+  "suricata_eve_path": "C:\\Users\\Kaustubh\\Desktop\\nids\\data\\suricata_eve.json",
+  "suricata_enabled": true,
+  "suricata_rule_count": 1842,
+  "max_packet_buffer": 300,
+  "retention_days": 30,
+  "auto_start_capture": true,
+  "theme": "light",
+  "rules": {
+    "PORT_SCAN": {
+      "id": "PORT_SCAN",
+      "name": "TCP Port Scan",
+      "description": "Detects a single source probing many unique destination ports in a short window.",
+      "protocol": "TCP",
+      "severity": "High",
+      "threshold": 15,
+      "window_seconds": 10,
+      "cooldown_seconds": 8,
+      "enabled": true
+    },
+    "SYN_FLOOD_PATTERN": {
+      "id": "SYN_FLOOD_PATTERN",
+      "name": "TCP SYN Flood Pattern",
+      "description": "Detects high-rate TCP SYN-only frames targeting a host/port without handshake completion.",
+      "protocol": "TCP",
+      "severity": "Critical",
+      "threshold": 100,
+      "window_seconds": 10,
+      "cooldown_seconds": 8,
+      "enabled": true
+    },
+    "ICMP_ANOMALY": {
+      "id": "ICMP_ANOMALY",
+      "name": "ICMP Echo Burst",
+      "description": "Detects abnormal ICMP Echo request bursts exceeding baseline threshold.",
+      "protocol": "ICMP",
+      "severity": "Medium",
+      "threshold": 50,
+      "window_seconds": 5,
+      "cooldown_seconds": 8,
+      "enabled": true
+    },
+    "BRUTE_FORCE_AUTH": {
+      "id": "BRUTE_FORCE_AUTH",
+      "name": "Auth Service Brute Force",
+      "description": "Detects repeated connection attempts to SSH/RDP/SMB/FTP ports (21, 22, 445, 3389).",
+      "protocol": "TCP",
+      "severity": "High",
+      "threshold": 20,
+      "window_seconds": 15,
+      "cooldown_seconds": 10,
+      "enabled": true
+    },
+    "DNS_ANOMALY": {
+      "id": "DNS_ANOMALY",
+      "name": "Suspicious DNS Burst",
+      "description": "Detects high-frequency DNS queries or suspicious high-entropy/C2-like domains.",
+      "protocol": "DNS",
+      "severity": "Medium",
+      "threshold": 80,
+      "window_seconds": 10,
+      "cooldown_seconds": 10,
+      "enabled": true
+    }
+  }
+}
