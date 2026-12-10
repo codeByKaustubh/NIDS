@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import os
+import secrets
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Literal, Optional, Set
+from urllib.parse import urlparse
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import __version__
 from .capture import CaptureManager, list_network_adapters
@@ -21,6 +25,7 @@ from .config import (
     DB_PATH,
     AppConfig,
     load_config,
+    resolve_safe_eve_path,
     save_config,
 )
 from .db import Database
@@ -28,28 +33,80 @@ from .detectors import TelemetryEngine
 from .suricata import SuricataTailer
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+MAX_WS_CLIENTS = 50
+CSRF_COOKIE_NAME = "netsentinel_csrf"
+MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+CSP_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self' https://cdn.tailwindcss.com https://cdn.jsdelivr.net; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com; "
+    "img-src 'self' data:; "
+    "connect-src 'self' ws: wss:; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'"
+)
+
+
+def _allowed_hosts() -> Set[str]:
+    hosts = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
+    extra = os.environ.get("NETSENTINEL_ALLOWED_HOSTS", "")
+    for item in extra.split(","):
+        cleaned = item.strip().lower()
+        if cleaned:
+            hosts.add(cleaned)
+    return hosts
+
+
+def _extract_hostname(host_header: str) -> str:
+    value = (host_header or "").strip().lower()
+    if value.startswith("["):
+        end = value.find("]")
+        return value[: end + 1] if end != -1 else value
+    return value.split(":", 1)[0]
+
+
+def _is_same_origin(candidate_url: str, host_header: str) -> bool:
+    try:
+        parsed = urlparse(candidate_url)
+    except ValueError:
+        return False
+    if not parsed.netloc:
+        return False
+    return parsed.netloc.lower() == host_header.strip().lower()
+
+
+def _validate_adapter_choice(adapter: str) -> str:
+    cleaned = adapter.strip()
+    if not cleaned or cleaned == "auto":
+        return "auto"
+    known_ids = {a["id"] for a in list_network_adapters()}
+    if cleaned not in known_ids:
+        raise HTTPException(status_code=400, detail="Unknown network adapter selected.")
+    return cleaned
 
 
 class CaptureStartRequest(BaseModel):
-    adapter: Optional[str] = None
-    mode: Optional[str] = None
+    adapter: Optional[str] = Field(default=None, max_length=200)
+    mode: Optional[Literal["simulation", "live", "auto"]] = None
 
 
 class RuleUpdateRequest(BaseModel):
     enabled: Optional[bool] = None
-    threshold: Optional[int] = None
-    window_seconds: Optional[int] = None
-    severity: Optional[str] = None
+    threshold: Optional[int] = Field(default=None, ge=1, le=100000)
+    window_seconds: Optional[int] = Field(default=None, ge=1, le=3600)
+    severity: Optional[Literal["Critical", "High", "Medium", "Low"]] = None
 
 
 class SettingsUpdateRequest(BaseModel):
-    capture_mode: Optional[str] = None
-    selected_adapter: Optional[str] = None
-    suricata_eve_path: Optional[str] = None
+    capture_mode: Optional[Literal["simulation", "live", "auto"]] = None
+    selected_adapter: Optional[str] = Field(default=None, max_length=200)
+    suricata_eve_path: Optional[str] = Field(default=None, max_length=500)
     suricata_enabled: Optional[bool] = None
-    retention_days: Optional[int] = None
+    retention_days: Optional[int] = Field(default=None, ge=1, le=3650)
     auto_start_capture: Optional[bool] = None
-    theme: Optional[str] = None
+    theme: Optional[Literal["light", "dark"]] = None
 
 
 class NetSentinelRuntime:
@@ -203,16 +260,71 @@ def create_app(
 
     app = FastAPI(title="NetSentinel Hybrid NIDS", version=__version__, lifespan=lifespan)
     app.state.runtime = runtime
+    allowed_hosts = _allowed_hosts()
+
+    @app.middleware("http")
+    async def security_middleware(request: Request, call_next):
+        host_header = request.headers.get("host", "")
+        hostname = _extract_hostname(host_header)
+        if not hostname or hostname not in allowed_hosts:
+            return JSONResponse({"detail": "Invalid Host header."}, status_code=400)
+
+        api_token = os.environ.get("NETSENTINEL_API_TOKEN", "").strip()
+        if api_token and request.url.path.startswith("/api/"):
+            auth_header = request.headers.get("authorization", "")
+            bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+            x_key = request.headers.get("x-api-key", "").strip()
+            provided = bearer or x_key
+            if not provided or not hmac.compare_digest(provided, api_token):
+                return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+
+        if request.method in MUTATING_METHODS:
+            sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+            if sec_fetch_site and sec_fetch_site not in {"same-origin", "none"}:
+                return JSONResponse({"detail": "Cross-site request blocked."}, status_code=403)
+
+            origin = request.headers.get("origin")
+            if origin and not _is_same_origin(origin, host_header):
+                return JSONResponse({"detail": "Cross-origin request blocked."}, status_code=403)
+
+            referer = request.headers.get("referer")
+            if not origin and referer and not _is_same_origin(referer, host_header):
+                return JSONResponse({"detail": "Cross-origin referer blocked."}, status_code=403)
+
+            csrf_cookie = request.cookies.get(CSRF_COOKIE_NAME)
+            if csrf_cookie or origin or referer or sec_fetch_site:
+                csrf_header = request.headers.get("x-csrf-token", "")
+                if not csrf_cookie or not csrf_header or not hmac.compare_digest(csrf_cookie, csrf_header):
+                    return JSONResponse({"detail": "CSRF validation failed."}, status_code=403)
+
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        response.headers["Content-Security-Policy"] = CSP_POLICY
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     @app.get("/")
-    async def serve_index():
+    async def serve_index(request: Request):
         index_file = STATIC_DIR / "index.html"
         if not index_file.exists():
             raise HTTPException(status_code=404, detail="UI bundle not found")
-        return FileResponse(str(index_file))
+        response = FileResponse(str(index_file))
+        if not request.cookies.get(CSRF_COOKIE_NAME):
+            response.set_cookie(
+                key=CSRF_COOKIE_NAME,
+                value=secrets.token_urlsafe(32),
+                httponly=False,
+                samesite="strict",
+                secure=request.url.scheme == "https",
+            )
+        return response
 
     @app.get("/api/health")
     async def api_health():
@@ -221,7 +333,7 @@ def create_app(
             "version": __version__,
             "capture": runtime.capture.get_status(),
             "suricata": runtime.suricata.get_status(),
-            "db": {"path": str(runtime.db.db_path), "status": "CONNECTED"},
+            "db": {"path": runtime.db.db_path.name, "status": "CONNECTED"},
         }
 
     @app.get("/api/adapters")
@@ -230,12 +342,15 @@ def create_app(
 
     @app.post("/api/capture/start")
     async def api_capture_start(req: CaptureStartRequest):
-        if req.adapter:
-            runtime.config.selected_adapter = req.adapter
-        if req.mode:
+        if req.adapter is not None:
+            runtime.config.selected_adapter = _validate_adapter_choice(req.adapter)
+        if req.mode is not None:
             runtime.config.capture_mode = req.mode
         save_config(runtime.config, runtime.config_path)
-        status = runtime.capture.start(adapter=req.adapter, mode=req.mode)
+        status = runtime.capture.start(
+            adapter=runtime.config.selected_adapter if req.adapter is not None else None,
+            mode=req.mode,
+        )
         return {"capture": status}
 
     @app.post("/api/capture/stop")
@@ -249,8 +364,8 @@ def create_app(
 
     @app.get("/api/traffic")
     async def api_traffic(
-        protocol: str = "ALL",
-        search: str = "",
+        protocol: str = Query("ALL", pattern="^(ALL|TCP|UDP|DNS|ICMP|Other)$"),
+        search: str = Query("", max_length=200),
         limit: int = Query(100, ge=1, le=300),
     ):
         snap = runtime.telemetry.get_snapshot(window="1m")
@@ -267,10 +382,10 @@ def create_app(
 
     @app.get("/api/alerts")
     async def api_alerts(
-        source: str = "ALL",
-        severity: str = "ALL",
-        status: str = "ALL",
-        search: str = "",
+        source: str = Query("ALL", pattern="^(ALL|CUSTOM|SURICATA)$"),
+        severity: str = Query("ALL", pattern="^(ALL|Critical|High|Medium|Low)$"),
+        status: str = Query("ALL", pattern="^(ALL|Open|Acknowledged)$"),
+        search: str = Query("", max_length=200),
         limit: int = Query(100, ge=1, le=1000),
         offset: int = Query(0, ge=0),
     ):
@@ -303,7 +418,10 @@ def create_app(
         return {"deleted": deleted, "summary": runtime.db.get_alert_summary()}
 
     @app.get("/api/alerts/export")
-    async def api_export_alerts(source: str = "ALL", severity: str = "ALL"):
+    async def api_export_alerts(
+        source: str = Query("ALL", pattern="^(ALL|CUSTOM|SURICATA)$"),
+        severity: str = Query("ALL", pattern="^(ALL|Critical|High|Medium|Low)$"),
+    ):
         csv_text = runtime.db.export_csv(source=source, severity=severity)
         return PlainTextResponse(
             content=csv_text,
@@ -330,18 +448,18 @@ def create_app(
             raise HTTPException(status_code=404, detail="Rule not found")
         if req.enabled is not None:
             rule.enabled = req.enabled
-        if req.threshold is not None and req.threshold >= 1:
+        if req.threshold is not None:
             rule.threshold = req.threshold
-        if req.window_seconds is not None and req.window_seconds >= 1:
+        if req.window_seconds is not None:
             rule.window_seconds = req.window_seconds
-        if req.severity in {"Critical", "High", "Medium", "Low"}:
+        if req.severity is not None:
             rule.severity = req.severity
         runtime.telemetry.update_rules(runtime.config.rules)
         save_config(runtime.config, runtime.config_path)
         return {"rule": asdict(rule)}
 
     @app.post("/api/simulate/{scenario}")
-    async def api_simulate(scenario: str):
+    async def api_simulate(scenario: Literal["port_scan", "syn_flood", "icmp_burst", "brute_force", "suricata_eve"]):
         try:
             result = runtime.capture.simulate_scenario(scenario)
             return result
@@ -354,7 +472,7 @@ def create_app(
         cfg.pop("rules", None)
         return {
             "settings": cfg,
-            "db_path": str(runtime.db.db_path),
+            "db_path": runtime.db.db_path.name,
             "capture": runtime.capture.get_status(),
             "suricata": runtime.suricata.get_status(),
         }
@@ -362,22 +480,27 @@ def create_app(
     @app.put("/api/settings")
     async def api_update_settings(req: SettingsUpdateRequest):
         cfg = runtime.config
-        if req.capture_mode in {"simulation", "live", "auto"}:
+        if req.suricata_eve_path is not None:
+            try:
+                resolved_eve = resolve_safe_eve_path(req.suricata_eve_path)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            cfg.suricata_eve_path = str(resolved_eve)
+            runtime.capture.eve_path = resolved_eve
+        if req.selected_adapter is not None:
+            validated_adapter = _validate_adapter_choice(req.selected_adapter)
+            cfg.selected_adapter = validated_adapter
+            runtime.capture.selected_adapter = validated_adapter
+        if req.capture_mode is not None:
             cfg.capture_mode = req.capture_mode
             runtime.capture.requested_mode = req.capture_mode
-        if req.selected_adapter is not None:
-            cfg.selected_adapter = req.selected_adapter
-            runtime.capture.selected_adapter = req.selected_adapter
-        if req.suricata_eve_path is not None:
-            cfg.suricata_eve_path = req.suricata_eve_path
-            runtime.capture.eve_path = Path(req.suricata_eve_path)
         if req.suricata_enabled is not None:
             cfg.suricata_enabled = req.suricata_enabled
-        if req.retention_days is not None and req.retention_days >= 1:
+        if req.retention_days is not None:
             cfg.retention_days = req.retention_days
         if req.auto_start_capture is not None:
             cfg.auto_start_capture = req.auto_start_capture
-        if req.theme in {"light", "dark"}:
+        if req.theme is not None:
             cfg.theme = req.theme
 
         runtime.suricata.configure(
@@ -395,8 +518,31 @@ def create_app(
 
     @app.websocket("/ws/telemetry")
     async def ws_telemetry(websocket: WebSocket):
-        await websocket.accept()
+        host_header = websocket.headers.get("host", "")
+        hostname = _extract_hostname(host_header)
+        origin = websocket.headers.get("origin")
+        if not hostname or hostname not in allowed_hosts:
+            await websocket.close(code=1008)
+            return
+        if origin and not _is_same_origin(origin, host_header):
+            await websocket.close(code=1008)
+            return
+
+        api_token = os.environ.get("NETSENTINEL_API_TOKEN", "").strip()
+        if api_token:
+            auth_header = websocket.headers.get("authorization", "")
+            bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+            x_key = websocket.headers.get("x-api-key", "").strip()
+            provided = bearer or x_key
+            if not provided or not hmac.compare_digest(provided, api_token):
+                await websocket.close(code=1008)
+                return
+
         async with runtime._ws_lock:
+            if len(runtime.ws_clients) >= MAX_WS_CLIENTS:
+                await websocket.close(code=1008)
+                return
+            await websocket.accept()
             runtime.ws_clients.add(websocket)
         try:
             await websocket.send_json(

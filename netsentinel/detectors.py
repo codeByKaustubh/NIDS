@@ -33,6 +33,9 @@ class TelemetryEngine:
     """Maintains sliding-window detectors, protocol counters, and live packet/throughput buffers."""
 
     AUTH_PORTS: Set[int] = {21, 22, 23, 445, 3389}
+    MAX_TRACKED_KEYS: int = 5000
+    MAX_ACTIVE_IPS: int = 10000
+    MAX_COOLDOWNS: int = 5000
 
     def __init__(
         self,
@@ -140,8 +143,14 @@ class TelemetryEngine:
             self.total_bytes += pkt.length
             proto_key = pkt.protocol if pkt.protocol in {"TCP", "UDP", "DNS", "ICMP"} else "Other"
             self.protocol_counts[proto_key] += 1
+            if len(self.active_ips) >= self.MAX_ACTIVE_IPS:
+                self.active_ips.clear()
             self.active_ips.add(pkt.src_ip)
             self.active_ips.add(pkt.dst_ip)
+            if len(self.talker_packets) >= self.MAX_TRACKED_KEYS and pkt.src_ip not in self.talker_packets:
+                # Keep top talkers bounded under high-cardinality IP floods
+                self.talker_packets = Counter(dict(self.talker_packets.most_common(self.MAX_TRACKED_KEYS // 2)))
+                self.talker_bytes = Counter({ip: self.talker_bytes[ip] for ip in self.talker_packets})
             self.talker_packets[pkt.src_ip] += 1
             self.talker_bytes[pkt.src_ip] += pkt.length
 
@@ -166,7 +175,18 @@ class TelemetryEngine:
 
         return alerts_to_emit
 
+    def _prune_window_dict(self, store: dict) -> None:
+        """Evict oldest window buckets if unique source/flow cardinality grows too high."""
+        if len(store) >= self.MAX_TRACKED_KEYS:
+            for k in list(store.keys())[: len(store) // 2]:
+                store.pop(k, None)
+
     def _can_fire_locked(self, rule: RuleConfig, key: str, now: float) -> bool:
+        if len(self._cooldowns) >= self.MAX_COOLDOWNS:
+            cutoff = now - 3600
+            self._cooldowns = {k: v for k, v in self._cooldowns.items() if v >= cutoff}
+            if len(self._cooldowns) >= self.MAX_COOLDOWNS:
+                self._cooldowns.clear()
         last = self._cooldowns.get((rule.id, key), 0.0)
         if now - last < rule.cooldown_seconds:
             return False
@@ -181,6 +201,8 @@ class TelemetryEngine:
         ps_rule = self.rules.get("PORT_SCAN")
         if ps_rule and ps_rule.enabled and pkt.protocol == "TCP" and pkt.dst_port is not None:
             key = (pkt.src_ip, pkt.dst_ip)
+            if key not in self._port_scan_win:
+                self._prune_window_dict(self._port_scan_win)
             dq = self._port_scan_win[key]
             dq.append((now, pkt.dst_port))
             cutoff = now - ps_rule.window_seconds
@@ -219,6 +241,8 @@ class TelemetryEngine:
             and "A" not in pkt.flags
         ):
             key3 = (pkt.src_ip, pkt.dst_ip, pkt.dst_port)
+            if key3 not in self._syn_flood_win:
+                self._prune_window_dict(self._syn_flood_win)
             dq_sf = self._syn_flood_win[key3]
             dq_sf.append(now)
             cutoff = now - sf_rule.window_seconds
@@ -247,6 +271,8 @@ class TelemetryEngine:
         # 3. ICMP Echo Burst
         icmp_rule = self.rules.get("ICMP_ANOMALY")
         if icmp_rule and icmp_rule.enabled and pkt.protocol == "ICMP":
+            if pkt.src_ip not in self._icmp_win:
+                self._prune_window_dict(self._icmp_win)
             dq_ic = self._icmp_win[pkt.src_ip]
             dq_ic.append(now)
             cutoff = now - icmp_rule.window_seconds
@@ -282,6 +308,8 @@ class TelemetryEngine:
             and ("S" in pkt.flags or not pkt.flags)
         ):
             key3 = (pkt.src_ip, pkt.dst_ip, pkt.dst_port)
+            if key3 not in self._brute_win:
+                self._prune_window_dict(self._brute_win)
             dq_bf = self._brute_win[key3]
             dq_bf.append(now)
             cutoff = now - bf_rule.window_seconds
@@ -310,6 +338,8 @@ class TelemetryEngine:
         # 5. Suspicious DNS Burst
         dns_rule = self.rules.get("DNS_ANOMALY")
         if dns_rule and dns_rule.enabled and pkt.protocol == "DNS":
+            if pkt.src_ip not in self._dns_win:
+                self._prune_window_dict(self._dns_win)
             dq_dns = self._dns_win[pkt.src_ip]
             dq_dns.append((now, pkt.info))
             cutoff = now - dns_rule.window_seconds

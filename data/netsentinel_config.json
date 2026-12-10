@@ -1,7 +1,7 @@
 {
   "capture_mode": "auto",
   "selected_adapter": "auto",
-  "suricata_eve_path": "C:\\Users\\Kaustubh\\Desktop\\nids\\data\\suricata_eve.json",
+  "suricata_eve_path": "data/suricata_eve.json",
   "suricata_enabled": true,
   "suricata_rule_count": 1842,
   "max_packet_buffer": 300,

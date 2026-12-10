@@ -16,8 +16,44 @@
     trafficChart: null,
     protocolChart: null,
     ws: null,
+    wsRetryMs: 2500,
     latestOverview: null,
   };
+
+  function getCsrfToken() {
+    const match = document.cookie.match(/(?:^|;\s*)netsentinel_csrf=([^;]+)/);
+    return match ? decodeURIComponent(match[1]) : "";
+  }
+
+  async function apiRequest(url, options = {}) {
+    const method = (options.method || "GET").toUpperCase();
+    const headers = new Headers(options.headers || {});
+    if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+      const csrf = getCsrfToken();
+      if (csrf) {
+        headers.set("X-CSRF-Token", csrf);
+      }
+    }
+    const res = await fetch(url, {
+      ...options,
+      method,
+      headers,
+      credentials: "same-origin",
+    });
+    if (!res.ok) {
+      let detail = `Request failed (${res.status})`;
+      try {
+        const errBody = await res.json();
+        if (errBody && errBody.detail) {
+          detail = Array.isArray(errBody.detail)
+            ? errBody.detail.map((d) => d.msg || String(d)).join("; ")
+            : String(errBody.detail);
+        }
+      } catch (_) {}
+      throw new Error(detail);
+    }
+    return res.json();
+  }
 
   function escapeHtml(str) {
     return String(str ?? "")
@@ -294,7 +330,7 @@
               <span class="inline-block w-2.5 h-2.5 rounded-full" style="background:${colors[i]}"></span>
               ${escapeHtml(p.protocol)}
             </span>
-            <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">${p.percent}% (${p.count.toLocaleString()})</span>
+            <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">${Number(p.percent) || 0}% (${(Number(p.count) || 0).toLocaleString()})</span>
           </div>`
         )
         .join("");
@@ -330,8 +366,7 @@
 
   // ---- API Fetchers ----
   async function fetchAdapters() {
-    const res = await fetch("/api/adapters");
-    const data = await res.json();
+    const data = await apiRequest("/api/adapters");
     const sel = document.getElementById("adapter-select");
     const current = sel.value;
     sel.innerHTML = `<option value="auto">Auto-detect active adapter</option>`;
@@ -345,8 +380,7 @@
   }
 
   async function fetchOverview() {
-    const res = await fetch(`/api/overview?window=${encodeURIComponent(state.overviewWindow)}`);
-    const data = await res.json();
+    const data = await apiRequest(`/api/overview?window=${encodeURIComponent(state.overviewWindow)}`);
     renderOverview(data);
   }
 
@@ -357,8 +391,7 @@
       search: state.trafficSearch,
       limit: "100",
     });
-    const res = await fetch(`/api/traffic?${params.toString()}`);
-    const data = await res.json();
+    const data = await apiRequest(`/api/traffic?${params.toString()}`);
 
     const tbody = document.getElementById("traffic-tbody");
     const packets = data.packets || [];
@@ -378,7 +411,7 @@
             <td class="px-gutter-md py-gutter-xs font-mono text-mono-sm font-medium">${escapeHtml(p.protocol)}</td>
             <td class="px-gutter-md py-gutter-xs font-mono text-mono-sm tabular-nums">${escapeHtml(src)}</td>
             <td class="px-gutter-md py-gutter-xs font-mono text-mono-sm tabular-nums">${escapeHtml(dst)}</td>
-            <td class="px-gutter-md py-gutter-xs font-mono text-mono-sm tabular-nums">${p.length}</td>
+            <td class="px-gutter-md py-gutter-xs font-mono text-mono-sm tabular-nums">${Number(p.length) || 0}</td>
             <td class="px-gutter-md py-gutter-xs font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">${escapeHtml(p.info || p.flags || "-")}</td>
           </tr>`;
         })
@@ -393,7 +426,7 @@
             (t) => `
           <div class="flex items-center justify-between gap-gutter-sm py-gutter-xs border-b border-light-outline-variant/50 last:border-b-0">
             <span class="font-mono text-mono-sm truncate">${escapeHtml(t.ip)}</span>
-            <span class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">${t.packets.toLocaleString()} / ${formatBytes(t.bytes)}</span>
+            <span class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">${(Number(t.packets) || 0).toLocaleString()} / ${formatBytes(Number(t.bytes) || 0)}</span>
           </div>`
           )
           .join("")
@@ -401,8 +434,7 @@
   }
 
   async function fetchRules() {
-    const res = await fetch("/api/rules");
-    const data = await res.json();
+    const data = await apiRequest("/api/rules");
     const tbody = document.getElementById("rules-tbody");
     tbody.innerHTML = (data.custom_rules || [])
       .map(
@@ -421,10 +453,10 @@
           </select>
         </td>
         <td class="px-gutter-lg py-gutter-md">
-          <input type="number" min="1" value="${r.threshold}" data-rule-id="${escapeHtml(r.id)}" data-field="threshold" class="rule-input w-20 rounded-sm border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-lowest dark:bg-dark-surface-container-low px-gutter-sm py-gutter-xs font-mono text-mono-sm tabular-nums">
+          <input type="number" min="1" max="100000" value="${Number(r.threshold) || 1}" data-rule-id="${escapeHtml(r.id)}" data-field="threshold" class="rule-input w-20 rounded-sm border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-lowest dark:bg-dark-surface-container-low px-gutter-sm py-gutter-xs font-mono text-mono-sm tabular-nums">
         </td>
         <td class="px-gutter-lg py-gutter-md">
-          <input type="number" min="1" value="${r.window_seconds}" data-rule-id="${escapeHtml(r.id)}" data-field="window_seconds" class="rule-input w-20 rounded-sm border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-lowest dark:bg-dark-surface-container-low px-gutter-sm py-gutter-xs font-mono text-mono-sm tabular-nums">
+          <input type="number" min="1" max="3600" value="${Number(r.window_seconds) || 1}" data-rule-id="${escapeHtml(r.id)}" data-field="window_seconds" class="rule-input w-20 rounded-sm border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-lowest dark:bg-dark-surface-container-low px-gutter-sm py-gutter-xs font-mono text-mono-sm tabular-nums">
         </td>
         <td class="px-gutter-lg py-gutter-md">
           <input type="checkbox" ${r.enabled ? "checked" : ""} data-rule-id="${escapeHtml(r.id)}" data-field="enabled" class="rule-input rounded border-light-outline-variant text-light-primary focus:ring-light-primary">
@@ -439,12 +471,17 @@
         const field = el.getAttribute("data-field");
         let val = el.type === "checkbox" ? el.checked : el.value;
         if (field === "threshold" || field === "window_seconds") val = parseInt(val, 10);
-        await fetch(`/api/rules/${encodeURIComponent(ruleId)}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ [field]: val }),
-        });
-        showBanner(`Updated rule ${ruleId}`, "success");
+        try {
+          await apiRequest(`/api/rules/${encodeURIComponent(ruleId)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ [field]: val }),
+          });
+          showBanner(`Updated rule ${ruleId}`, "success");
+        } catch (err) {
+          showBanner(err.message, "error");
+          fetchRules();
+        }
       });
     });
 
@@ -467,8 +504,7 @@
     document.getElementById("history-export-link").href =
       `/api/alerts/export?source=${encodeURIComponent(state.historySource)}&severity=${encodeURIComponent(state.historySeverity)}`;
 
-    const res = await fetch(`/api/alerts?${params.toString()}`);
-    const data = await res.json();
+    const data = await apiRequest(`/api/alerts?${params.toString()}`);
     const tbody = document.getElementById("history-alerts-tbody");
     const alerts = data.alerts || [];
     if (!alerts.length) {
@@ -490,7 +526,7 @@
         <td class="px-gutter-md py-gutter-sm text-right">
           ${
             a.status === "Open"
-              ? `<button type="button" data-ack-id="${a.id}" class="ack-btn px-gutter-sm py-gutter-xs rounded-sm border border-light-outline-variant font-label text-label-md hover:bg-light-surface-container-low">Acknowledge</button>`
+              ? `<button type="button" data-ack-id="${Number(a.id) || 0}" class="ack-btn px-gutter-sm py-gutter-xs rounded-sm border border-light-outline-variant font-label text-label-md hover:bg-light-surface-container-low">Acknowledge</button>`
               : `<span class="font-mono text-mono-sm text-success">Done</span>`
           }
         </td>
@@ -501,16 +537,19 @@
     document.querySelectorAll(".ack-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const id = btn.getAttribute("data-ack-id");
-        await fetch(`/api/alerts/${id}/ack`, { method: "POST" });
-        fetchHistoryAlerts();
-        fetchOverview();
+        try {
+          await apiRequest(`/api/alerts/${encodeURIComponent(id)}/ack`, { method: "POST" });
+          fetchHistoryAlerts();
+          fetchOverview();
+        } catch (err) {
+          showBanner(err.message, "error");
+        }
       });
     });
   }
 
   async function fetchSettings() {
-    const res = await fetch("/api/settings");
-    const data = await res.json();
+    const data = await apiRequest("/api/settings");
     const s = data.settings;
     document.getElementById("setting-capture-mode").value = s.capture_mode;
     document.getElementById("setting-auto-start").checked = Boolean(s.auto_start_capture);
@@ -528,20 +567,23 @@
   // ---- Interactive Controls ----
   document.getElementById("capture-toggle-btn").addEventListener("click", async () => {
     const adapter = document.getElementById("adapter-select").value;
-    if (state.isCapturing) {
-      await fetch("/api/capture/stop", { method: "POST" });
-    } else {
-      const res = await fetch("/api/capture/start", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ adapter }),
-      });
-      const out = await res.json();
-      if (out.capture && out.capture.last_error) {
-        showBanner(out.capture.last_error, "error");
+    try {
+      if (state.isCapturing) {
+        await apiRequest("/api/capture/stop", { method: "POST" });
+      } else {
+        const out = await apiRequest("/api/capture/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ adapter }),
+        });
+        if (out.capture && out.capture.last_error) {
+          showBanner(out.capture.last_error, "error");
+        }
       }
+      fetchOverview();
+    } catch (err) {
+      showBanner(err.message, "error");
     }
-    fetchOverview();
   });
 
   document.getElementById("refresh-btn").addEventListener("click", () => {
@@ -607,10 +649,13 @@
   document.querySelectorAll(".sim-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const scenario = btn.getAttribute("data-scenario");
-      const res = await fetch(`/api/simulate/${encodeURIComponent(scenario)}`, { method: "POST" });
-      const data = await res.json();
-      showBanner(`Executed "${scenario}" simulation (${data.alerts_triggered} alert(s) triggered).`, "success");
-      setTimeout(fetchOverview, 350);
+      try {
+        const data = await apiRequest(`/api/simulate/${encodeURIComponent(scenario)}`, { method: "POST" });
+        showBanner(`Executed "${scenario}" simulation (${data.alerts_triggered} alert(s) triggered).`, "success");
+        setTimeout(fetchOverview, 350);
+      } catch (err) {
+        showBanner(err.message, "error");
+      }
     });
   });
 
@@ -630,9 +675,13 @@
   });
 
   document.getElementById("ack-all-btn").addEventListener("click", async () => {
-    await fetch("/api/alerts/ack-all", { method: "POST" });
-    fetchHistoryAlerts();
-    fetchOverview();
+    try {
+      await apiRequest("/api/alerts/ack-all", { method: "POST" });
+      fetchHistoryAlerts();
+      fetchOverview();
+    } catch (err) {
+      showBanner(err.message, "error");
+    }
   });
 
   // Settings form
@@ -646,27 +695,37 @@
       suricata_enabled: document.getElementById("setting-suri-enabled").checked,
       retention_days: parseInt(document.getElementById("setting-retention").value, 10) || 30,
     };
-    await fetch("/api/settings", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    applyTheme(payload.theme);
-    showBanner("Settings saved.", "success");
+    try {
+      await apiRequest("/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      applyTheme(payload.theme);
+      showBanner("Settings saved.", "success");
+    } catch (err) {
+      showBanner(err.message, "error");
+    }
   });
 
   document.getElementById("purge-alerts-btn").addEventListener("click", async () => {
-    const res = await fetch("/api/settings/purge", { method: "POST" });
-    const data = await res.json();
-    showBanner(`Purged ${data.purged} expired alert(s).`, "info");
-    fetchOverview();
+    try {
+      const data = await apiRequest("/api/settings/purge", { method: "POST" });
+      showBanner(`Purged ${data.purged} expired alert(s).`, "info");
+      fetchOverview();
+    } catch (err) {
+      showBanner(err.message, "error");
+    }
   });
 
   document.getElementById("clear-alerts-btn").addEventListener("click", async () => {
-    const res = await fetch("/api/alerts", { method: "DELETE" });
-    const data = await res.json();
-    showBanner(`Cleared ${data.deleted} stored alert(s).`, "info");
-    fetchOverview();
+    try {
+      const data = await apiRequest("/api/alerts", { method: "DELETE" });
+      showBanner(`Cleared ${data.deleted} stored alert(s).`, "info");
+      fetchOverview();
+    } catch (err) {
+      showBanner(err.message, "error");
+    }
   });
 
   // ---- WebSocket Live Telemetry ----
@@ -674,6 +733,10 @@
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${proto}//${location.host}/ws/telemetry`);
     state.ws = ws;
+
+    ws.onopen = () => {
+      state.wsRetryMs = 2500;
+    };
 
     ws.onmessage = (event) => {
       try {
@@ -693,7 +756,9 @@
     };
 
     ws.onclose = () => {
-      setTimeout(connectWebSocket, 2500);
+      const delay = state.wsRetryMs;
+      state.wsRetryMs = Math.min(state.wsRetryMs * 2, 30000);
+      setTimeout(connectWebSocket, delay);
     };
   }
 

@@ -10,6 +10,20 @@ from pathlib import Path
 from typing import Callable, Optional
 
 
+MAX_EVE_LINE_BYTES = 16384
+MAX_EVE_LINES_PER_POLL = 2000
+
+
+def _normalize_port(val: object) -> Optional[int]:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        port = int(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return port if 0 <= port <= 65535 else None
+
+
 def map_suricata_severity(sev_num: Optional[int]) -> str:
     """Normalize Suricata numeric severity (1=highest) into NetSentinel labels."""
     if sev_num is None:
@@ -26,24 +40,31 @@ def map_suricata_severity(sev_num: Optional[int]) -> str:
 def parse_eve_line(line: str) -> Optional[dict]:
     """Parse one Suricata EVE JSON line and return a normalized alert dict if it is an alert."""
     line = line.strip()
-    if not line:
+    if not line or len(line) > MAX_EVE_LINE_BYTES:
         return None
     try:
         record = json.loads(line)
     except json.JSONDecodeError:
         return None
 
-    if record.get("event_type") != "alert":
+    if not isinstance(record, dict) or record.get("event_type") != "alert":
         return None
 
-    alert_info = record.get("alert") or {}
+    alert_info = record.get("alert")
+    if not isinstance(alert_info, dict):
+        alert_info = {}
     sid = alert_info.get("signature_id")
-    signature = alert_info.get("signature") or "Suricata Signature Match"
-    category = alert_info.get("category") or ""
-    sev_label = map_suricata_severity(alert_info.get("severity"))
+    signature = str(alert_info.get("signature") or "Suricata Signature Match")[:256]
+    category = str(alert_info.get("category") or "")[:128]
+    raw_sev = alert_info.get("severity")
+    try:
+        sev_int = int(raw_sev) if raw_sev is not None else None
+    except (TypeError, ValueError):
+        sev_int = None
+    sev_label = map_suricata_severity(sev_int)
 
-    proto = str(record.get("proto") or "TCP").upper()
-    app_proto = str(record.get("app_proto") or "").upper()
+    proto = str(record.get("proto") or "TCP").upper()[:16]
+    app_proto = str(record.get("app_proto") or "").upper()[:16]
     if app_proto == "DNS":
         proto = "DNS"
 
@@ -56,21 +77,21 @@ def parse_eve_line(line: str) -> Optional[dict]:
         except ValueError:
             created_at = None
 
-    rule_id = f"SID {sid}" if sid is not None else "SURICATA_SIG"
+    rule_id = f"SID {int(sid)}" if isinstance(sid, int) else "SURICATA_SIG"
     desc = signature if not category else f"{signature} ({category})"
 
     return {
         "severity": sev_label,
         "source": "SURICATA",
         "protocol": proto,
-        "src_ip": record.get("src_ip") or "0.0.0.0",
-        "src_port": record.get("src_port"),
-        "dst_ip": record.get("dest_ip") or record.get("dst_ip") or "0.0.0.0",
-        "dst_port": record.get("dest_port") or record.get("dst_port"),
+        "src_ip": str(record.get("src_ip") or "0.0.0.0")[:64],
+        "src_port": _normalize_port(record.get("src_port")),
+        "dst_ip": str(record.get("dest_ip") or record.get("dst_ip") or "0.0.0.0")[:64],
+        "dst_port": _normalize_port(record.get("dest_port") or record.get("dst_port")),
         "rule_id": rule_id,
         "description": desc,
         "created_at": created_at,
-        "raw_metadata": json.dumps(record),
+        "raw_metadata": line[:4096],
     }
 
 
@@ -171,9 +192,19 @@ class SuricataTailer:
                 self.status_text = "TAILING"
                 return
 
+            lines = []
             with path.open("r", encoding="utf-8", errors="replace") as fh:
                 fh.seek(self._offset)
-                lines = fh.readlines()
+                for _ in range(MAX_EVE_LINES_PER_POLL):
+                    line = fh.readline(MAX_EVE_LINE_BYTES + 1)
+                    if not line:
+                        break
+                    if len(line) > MAX_EVE_LINE_BYTES:
+                        # Discard rest of oversized line without buffering it
+                        while line and not line.endswith("\n"):
+                            line = fh.readline(MAX_EVE_LINE_BYTES)
+                        continue
+                    lines.append(line)
                 self._offset = fh.tell()
             self.status_text = "TAILING"
 

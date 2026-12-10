@@ -23,7 +23,7 @@ NetSentinel runs a dual-path detection pipeline backed by a WebSocket telemetry 
   - **Simulation (default):** Generates realistic baseline network traffic (`TCP`, `UDP`, `DNS`, `ICMP`, `Other`) and periodic anomaly bursts immediately without requiring Administrator elevation.
   - **Live (Npcap + Scapy):** Captures live wire traffic from Windows network interfaces enumerated via `psutil`.
   - **Auto:** Attempts live Npcap/Scapy capture and automatically falls back to Simulation mode if unavailable.
-- **5-View Web Dashboard (`static/index.html`, `static/app.js`):**
+- **5-View Web Dashboard (`static/index.html`, `static/app.js`, `static/tailwind-config.js`):**
   - **Overview:** KPI cards (packets/volume, hybrid alert totals, dual-path engine health), live throughput chart (`1m`, `5m`, `15m`), protocol distribution chart, and recent normalized alerts.
   - **Live Traffic:** Rolling packet ring buffer (default capacity: `300` frames) with protocol chips, text search, view freeze toggle, and Top Source IPs.
   - **Threat Detection:** **Controlled Threat Simulation Lab** (`port_scan`, `syn_flood`, `icmp_burst`, `brute_force`, `suricata_eve`), live rule configuration, and Suricata EVE pipeline status.
@@ -69,6 +69,17 @@ To enable live wire capture on Windows 10/11:
 
 All rule thresholds, window durations, severities, and enabled states can be modified at runtime in the **Threat Detection** view or via `PATCH /api/rules/{rule_id}`.
 
+## Security Hardening & Environment Variables
+
+NetSentinel includes built-in safeguards for local and controlled network deployments:
+
+- **CSRF, Origin & Host Validation:** Mutating endpoints (`POST`, `PUT`, `PATCH`, `DELETE`) and `/ws/telemetry` enforce same-origin `Origin`/`Referer`/`Sec-Fetch-Site` checks, a `SameSite=Strict` double-submit CSRF token (`netsentinel_csrf` cookie + `X-CSRF-Token` header), and `Host` header validation against loopback hosts.
+- **Security Headers & Strict CSP:** Responses set `Content-Security-Policy` (no inline scripts), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, and `Cache-Control: no-store` on `/api/*`.
+- **Path & Input Safety:** `suricata_eve_path` is restricted to `data/` (or `C:\Program Files\Suricata\log` for tailing) with `.json`/`.jsonl` validation; simulated EVE injection writes only inside `data/`; CSV exports neutralize spreadsheet formulas; SQLite `LIKE` queries escape wildcards; and detector/EVE buffers are memory-bounded.
+- **Optional Non-Loopback Access Controls:**
+  - `NETSENTINEL_API_TOKEN`: When set, requires `Authorization: Bearer <token>` or `X-API-Key: <token>` on `/api/*` and `/ws/telemetry`.
+  - `NETSENTINEL_ALLOWED_HOSTS`: Comma-separated list of additional allowed `Host` header hostnames beyond loopback (`127.0.0.1`, `localhost`, `::1`).
+
 ## API & WebSocket Endpoints
 
 | Method | Endpoint | Description |
@@ -113,14 +124,15 @@ NIDS/
 │   └── suricata.py               # Suricata eve.json tailer and alert normalizer
 ├── static/
 │   ├── index.html                # Tailwind CSS dashboard UI
+│   ├── tailwind-config.js        # Externalized Tailwind theme configuration
 │   └── app.js                    # WebSocket client, Chart.js charts, and UI logic
 └── tests/
-    └── test_netsentinel.py       # Unit and FastAPI integration tests
+    └── test_netsentinel.py       # Unit, FastAPI, and security hardening tests
 ```
 
 ## Running Tests
 
-Run the test suite (requires `httpx` for FastAPI endpoint tests):
+Run the 10-test suite (requires `httpx` for FastAPI endpoint and security tests):
 
 ```powershell
 python -m unittest discover -s tests -v

@@ -28,6 +28,21 @@ def local_hms(iso_ts: Optional[str] = None) -> str:
         return iso_ts[-8:]
 
 
+def _sanitize_csv_cell(value: Any) -> str:
+    """Neutralize spreadsheet formula injection in exported CSV cells."""
+    if value is None:
+        return ""
+    text = str(value)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{text}"
+    return text
+
+
+def _escape_like(term: str) -> str:
+    """Escape SQLite LIKE wildcards so user input is matched literally."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 class Database:
     """Thread-safe SQLite store for normalized hybrid alerts."""
 
@@ -149,12 +164,16 @@ class Database:
             clauses.append("LOWER(status) = ?")
             params.append(status.lower())
         if search:
-            like = f"%{search.strip()}%"
-            clauses.append(
-                "(alert_code LIKE ? OR src_ip LIKE ? OR dst_ip LIKE ? OR rule_id LIKE ? OR description LIKE ?)"
-            )
-            params.extend([like, like, like, like, like])
+            cleaned = search.strip()[:200]
+            if cleaned:
+                like = f"%{_escape_like(cleaned)}%"
+                clauses.append(
+                    "(alert_code LIKE ? ESCAPE '\\' OR src_ip LIKE ? ESCAPE '\\' OR dst_ip LIKE ? ESCAPE '\\' OR rule_id LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\')"
+                )
+                params.extend([like, like, like, like, like])
 
+        limit = max(1, min(5000, int(limit)))
+        offset = max(0, int(offset))
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"SELECT * FROM alerts {where_sql} ORDER BY id DESC LIMIT ? OFFSET ?"
         params.extend([limit, offset])
@@ -218,7 +237,8 @@ class Database:
 
     def purge_older_than(self, days: int) -> int:
         """Delete alerts older than the specified retention days."""
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime(
+        safe_days = max(1, min(3650, int(days)))
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=safe_days)).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
         )
         with self._lock:
@@ -257,18 +277,18 @@ class Database:
         for a in alerts:
             writer.writerow(
                 [
-                    a["alert_code"],
-                    a["created_at"],
-                    a["severity"],
-                    a["source"],
-                    a["protocol"],
-                    a["src_ip"],
-                    a["src_port"] or "",
-                    a["dst_ip"],
-                    a["dst_port"] or "",
-                    a["rule_id"],
-                    a["status"],
-                    a["description"],
+                    _sanitize_csv_cell(a["alert_code"]),
+                    _sanitize_csv_cell(a["created_at"]),
+                    _sanitize_csv_cell(a["severity"]),
+                    _sanitize_csv_cell(a["source"]),
+                    _sanitize_csv_cell(a["protocol"]),
+                    _sanitize_csv_cell(a["src_ip"]),
+                    _sanitize_csv_cell(a["src_port"] or ""),
+                    _sanitize_csv_cell(a["dst_ip"]),
+                    _sanitize_csv_cell(a["dst_port"] or ""),
+                    _sanitize_csv_cell(a["rule_id"]),
+                    _sanitize_csv_cell(a["status"]),
+                    _sanitize_csv_cell(a["description"]),
                 ]
             )
         return buf.getvalue()

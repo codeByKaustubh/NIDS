@@ -13,6 +13,7 @@ from typing import Dict, List, Optional
 
 import psutil
 
+from .config import resolve_safe_eve_path
 from .detectors import PacketEvent, TelemetryEngine
 from .suricata import append_eve_event
 
@@ -109,6 +110,8 @@ class CaptureManager:
             if adapter:
                 self.selected_adapter = adapter
             if mode:
+                if mode not in {"simulation", "live", "auto"}:
+                    raise ValueError(f"Unsupported capture mode: {mode}")
                 self.requested_mode = mode
             if self.is_capturing:
                 return self.get_status()
@@ -439,6 +442,9 @@ class CaptureManager:
                     )
                 )
         elif scenario == "suricata_eve":
+            safe_eve_path = resolve_safe_eve_path(
+                str(self.eve_path), allow_system_suricata=False
+            )
             eve_sample = random.choice(
                 [
                     {
@@ -480,11 +486,11 @@ class CaptureManager:
                     },
                 ]
             )
-            append_eve_event(self.eve_path, eve_sample)
+            append_eve_event(safe_eve_path, eve_sample)
             return {
                 "scenario": scenario,
                 "injected_eve": True,
-                "eve_path": str(self.eve_path),
+                "eve_path": safe_eve_path.name,
                 "alerts_triggered": 1,
             }
         else:

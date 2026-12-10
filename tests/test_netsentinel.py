@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 
 from netsentinel.app import create_app
-from netsentinel.config import default_rules
+from netsentinel.config import default_rules, resolve_safe_eve_path
 from netsentinel.db import Database
 from netsentinel.detectors import PacketEvent, TelemetryEngine
-from netsentinel.suricata import parse_eve_line
+from netsentinel.suricata import MAX_EVE_LINE_BYTES, parse_eve_line
 
 
 class TestDetectors(unittest.TestCase):
@@ -153,6 +155,34 @@ class TestDatabaseAndAPI(unittest.TestCase):
         self.assertIn("PORT_SCAN", csv_out)
         self.assertIn("192.168.1.105", csv_out)
 
+    def test_csv_formula_injection_and_like_escape(self) -> None:
+        db = Database(self.db_path)
+        db.insert_alert(
+            severity="High",
+            source="SURICATA",
+            protocol="TCP",
+            src_ip="192.168.1.10",
+            dst_ip="192.168.1.42",
+            rule_id="+CMD",
+            description="=HYPERLINK(\"http://evil\",\"click\") 100% bad",
+        )
+        db.insert_alert(
+            severity="Low",
+            source="CUSTOM",
+            protocol="TCP",
+            src_ip="192.168.1.11",
+            dst_ip="192.168.1.42",
+            rule_id="PORT_SCAN",
+            description="Normal alert",
+        )
+        csv_out = db.export_csv()
+        self.assertIn("'=HYPERLINK", csv_out)
+        self.assertIn("'+CMD", csv_out)
+
+        pct_matches = db.list_alerts(search="%")
+        self.assertEqual(len(pct_matches), 1)
+        self.assertIn("100% bad", pct_matches[0]["description"])
+
     def test_fastapi_endpoints(self) -> None:
         app = create_app(
             config_path=self.cfg_path,
@@ -170,6 +200,7 @@ class TestDatabaseAndAPI(unittest.TestCase):
                     r = await client.get("/")
                     self.assertEqual(r.status_code, 200)
                     self.assertIn("NetSentinel", r.text)
+                    csrf_headers = {"X-CSRF-Token": str(r.cookies.get("netsentinel_csrf"))}
 
                     health = (await client.get("/api/health")).json()
                     self.assertEqual(health["status"], "ok")
@@ -182,19 +213,33 @@ class TestDatabaseAndAPI(unittest.TestCase):
                     self.assertGreaterEqual(overview["kpis"]["alerts_total"], 1)
 
                     start_res = (
-                        await client.post("/api/capture/start", json={"mode": "simulation"})
+                        await client.post(
+                            "/api/capture/start",
+                            headers=csrf_headers,
+                            json={"mode": "simulation"},
+                        )
                     ).json()
                     self.assertTrue(start_res["capture"]["is_capturing"])
                     await asyncio.sleep(0.6)
                     traffic = (await client.get("/api/traffic")).json()
                     self.assertGreater(traffic["total_packets"], 0)
-                    stop_res = (await client.post("/api/capture/stop")).json()
+                    stop_res = (
+                        await client.post("/api/capture/stop", headers=csrf_headers)
+                    ).json()
                     self.assertFalse(stop_res["capture"]["is_capturing"])
 
-                    sim = (await client.post("/api/simulate/port_scan")).json()
+                    sim = (
+                        await client.post(
+                            "/api/simulate/port_scan", headers=csrf_headers
+                        )
+                    ).json()
                     self.assertGreaterEqual(sim["alerts_triggered"], 1)
 
-                    sim_eve = (await client.post("/api/simulate/suricata_eve")).json()
+                    sim_eve = (
+                        await client.post(
+                            "/api/simulate/suricata_eve", headers=csrf_headers
+                        )
+                    ).json()
                     self.assertTrue(sim_eve["injected_eve"])
 
                     rules = (await client.get("/api/rules")).json()
@@ -202,7 +247,9 @@ class TestDatabaseAndAPI(unittest.TestCase):
 
                     patch = (
                         await client.patch(
-                            "/api/rules/PORT_SCAN", json={"threshold": 25}
+                            "/api/rules/PORT_SCAN",
+                            headers=csrf_headers,
+                            json={"threshold": 25},
                         )
                     ).json()
                     self.assertEqual(patch["rule"]["threshold"], 25)
@@ -210,6 +257,127 @@ class TestDatabaseAndAPI(unittest.TestCase):
                     csv_res = await client.get("/api/alerts/export")
                     self.assertEqual(csv_res.status_code, 200)
                     self.assertIn("text/csv", csv_res.headers["content-type"])
+            finally:
+                await app.state.runtime.stop_services()
+
+        asyncio.run(_run())
+
+
+class TestSecurityHardening(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        tmp = Path(self.tmpdir.name)
+        self.db_path = tmp / "sec.db"
+        self.cfg_path = tmp / "sec_config.json"
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def test_eve_path_traversal_and_oversized_line_blocked(self) -> None:
+        with self.assertRaises(ValueError):
+            resolve_safe_eve_path("../../Windows/win.ini")
+        with self.assertRaises(ValueError):
+            resolve_safe_eve_path(r"\\attacker\share\eve.json")
+        with self.assertRaises(ValueError):
+            resolve_safe_eve_path("data/not_json.txt")
+
+        oversized = json.dumps(
+            {
+                "event_type": "alert",
+                "alert": {"signature": "A" * (MAX_EVE_LINE_BYTES + 100)},
+            }
+        )
+        self.assertIsNone(parse_eve_line(oversized))
+
+    def test_security_headers_csrf_host_and_validation(self) -> None:
+        app = create_app(
+            config_path=self.cfg_path,
+            db_path=self.db_path,
+            auto_start_override=False,
+        )
+
+        async def _run() -> None:
+            await app.state.runtime.start_services()
+            try:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="http://testserver"
+                ) as client:
+                    # 1. Security headers and CSRF cookie on index
+                    idx = await client.get("/")
+                    self.assertEqual(idx.status_code, 200)
+                    self.assertEqual(idx.headers.get("x-content-type-options"), "nosniff")
+                    self.assertEqual(idx.headers.get("x-frame-options"), "DENY")
+                    csp = idx.headers.get("content-security-policy", "")
+                    self.assertIn("script-src 'self'", csp)
+                    self.assertNotIn("script-src 'self' 'unsafe-inline'", csp)
+                    csrf_token = idx.cookies.get("netsentinel_csrf")
+                    self.assertTrue(csrf_token)
+
+                    # 2. CSRF enforcement once cookie is set
+                    no_csrf = await client.post("/api/alerts/ack-all")
+                    self.assertEqual(no_csrf.status_code, 403)
+                    with_csrf = await client.post(
+                        "/api/alerts/ack-all",
+                        headers={"X-CSRF-Token": str(csrf_token)},
+                    )
+                    self.assertEqual(with_csrf.status_code, 200)
+
+                    # 3. Cross-origin and Host header protections
+                    bad_origin = await client.post(
+                        "/api/alerts/ack-all",
+                        headers={
+                            "Origin": "https://evil.example",
+                            "X-CSRF-Token": str(csrf_token),
+                        },
+                    )
+                    self.assertEqual(bad_origin.status_code, 403)
+
+                    bad_sec_fetch = await client.post(
+                        "/api/alerts/ack-all",
+                        headers={
+                            "Sec-Fetch-Site": "cross-site",
+                            "X-CSRF-Token": str(csrf_token),
+                        },
+                    )
+                    self.assertEqual(bad_sec_fetch.status_code, 403)
+
+                    bad_host = await client.get(
+                        "/api/health", headers={"Host": "evil.example"}
+                    )
+                    self.assertEqual(bad_host.status_code, 400)
+
+                    # 4. Path traversal & input validation
+                    bad_path = await client.put(
+                        "/api/settings",
+                        headers={"X-CSRF-Token": str(csrf_token)},
+                        json={"suricata_eve_path": r"C:\Windows\System32\drivers\etc\hosts"},
+                    )
+                    self.assertEqual(bad_path.status_code, 400)
+
+                    bad_rule = await client.patch(
+                        "/api/rules/PORT_SCAN",
+                        headers={"X-CSRF-Token": str(csrf_token)},
+                        json={"threshold": -10},
+                    )
+                    self.assertEqual(bad_rule.status_code, 422)
+
+                    bad_adapter = await client.post(
+                        "/api/capture/start",
+                        headers={"X-CSRF-Token": str(csrf_token)},
+                        json={"mode": "simulation", "adapter": "nonexistent_adapter_xyz"},
+                    )
+                    self.assertEqual(bad_adapter.status_code, 400)
+
+                    # 5. Optional API token enforcement
+                    with patch.dict(os.environ, {"NETSENTINEL_API_TOKEN": "test-secret-value"}):
+                        unauth = await client.get("/api/health")
+                        self.assertEqual(unauth.status_code, 401)
+                        auth = await client.get(
+                            "/api/health",
+                            headers={"Authorization": "Bearer test-secret-value"},
+                        )
+                        self.assertEqual(auth.status_code, 200)
             finally:
                 await app.state.runtime.stop_services()
 
